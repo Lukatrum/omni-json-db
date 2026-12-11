@@ -1941,7 +1941,7 @@ class JDbReader(JDbBase):
 
             return th
 
-        if get_ident() in self.th_table:
+        if not isinstance(self.io.key_table, DictKeyTable) or get_ident() in self.th_table:
             return None
 
         def _warm_run():
