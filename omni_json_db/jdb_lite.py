@@ -1941,13 +1941,15 @@ class JDbReader(JDbBase):
 
             return th
 
-        if not isinstance(self.io.key_table, DictKeyTable) or get_ident() in self.th_table:
+        if get_ident() in self.th_table:
             return None
 
         def _warm_run():
             try:
                 with self.open(read_only=True):
-                    pass
+                    key_table = self.io.key_table
+                    for _key in key_table:
+                        pass
 
             except Exception as e: # pragma: no cover
                 self._warm_err = e
