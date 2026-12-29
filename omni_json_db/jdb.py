@@ -2438,7 +2438,6 @@ class JDb(JDbReader):
 
                 dst_io.change_APIs(api_ver, dst_io._data_type, dst_io._zip_type)
                 dst_io.write_header(key_fp_d, truncate=True)
-
                 fast_mode = fast_mode and dst_io._data_type == src_io._data_type and dst_io._zip_type == src_io._zip_type
                 src_io_read_value = src_io.read_value
                 src_io_unpad = src_io.unpad
@@ -2450,12 +2449,16 @@ class JDb(JDbReader):
                 dst_io_write_key = dst_io.write_key
                 dst_io_pad = dst_io.pad
                 dst_encode_row = jdb._encode_row
-                dst_get_val_fp = jdb.f_get_val_fp
                 dst_groups = dst_io.groups
                 dst_files_obj = jdb.files_obj
                 dst_create_jdb = jdb.create_jdb
                 dst_write = jdb.f_write
+                # dst_file_table = dst_io.file_table
+                dst_val_fp = None
                 dst_groups.clear()
+                dst_io.file_table.clear()
+                dst_file_id = dst_offset = dst_io.max_vfiles = 0
+                dst_max_file_size = dst_io.max_file_size
 
                 if signal:
                     print(signal, end='', flush=True)
@@ -2515,11 +2518,23 @@ class JDb(JDbReader):
                                 data = offset_d
                                 val_size_d = len(data)
                                 data_d = dst_io_pad(data, max_size=0)
-                                val_fp_d, file_id_d, offset_d = dst_get_val_fp(dst_fp, req_size=len(data_d), max_fp=128)
-                                val_fp_d.seek(offset_d)
-                                row_size_d = val_fp_d.write(data_d)
-                                dst_io.file_table[file_id_d] = max(dst_io.file_table[file_id_d], offset_d + row_size_d)
-                                dst_io.max_vfiles = max(dst_io.max_vfiles, file_id_d+1)
+                                req_size = len(data_d)
+                                if dst_val_fp is None:
+                                    dst_file_id = dst_offset = 0
+                                    dst_val_fp = dst_files_obj.VAL_open(dst_file_id, 'wb', buffering=VAL_FILE_BUF_SIZE)
+
+                                elif dst_offset+req_size > dst_max_file_size:
+                                    dst_io.file_table[dst_file_id] = dst_offset
+                                    dst_val_fp.close()
+                                    dst_io.max_vfiles += 1
+                                    dst_file_id += 1
+                                    dst_offset = 0
+                                    dst_val_fp = dst_files_obj.VAL_open(dst_file_id, 'wb', buffering=VAL_FILE_BUF_SIZE)
+
+                                file_id_d = dst_file_id
+                                offset_d = dst_offset
+                                row_size_d = dst_val_fp.write(data_d)
+                                dst_offset += row_size_d
 
                     else:
                         val_fp, __i, __o  = src_get_val_fp(src_fp, file_id, max_fp=128)
@@ -2538,11 +2553,23 @@ class JDb(JDbReader):
                             else:
                                 val_size_d = len(data)
                                 data_d = dst_io_pad(data, max_size=0)
-                                val_fp_d, file_id_d, offset_d = dst_get_val_fp(dst_fp, req_size=len(data_d), max_fp=128)
-                                val_fp_d.seek(offset_d)
-                                row_size_d = val_fp_d.write(data_d)
-                                dst_io.file_table[file_id_d] = max(dst_io.file_table[file_id_d], offset_d + row_size_d)
-                                dst_io.max_vfiles = max(dst_io.max_vfiles, file_id_d+1)
+                                req_size = len(data_d)
+                                if dst_val_fp is None:
+                                    dst_file_id = dst_offset = 0
+                                    dst_val_fp = dst_files_obj.VAL_open(dst_file_id, 'wb', buffering=VAL_FILE_BUF_SIZE)
+
+                                elif dst_offset+req_size > dst_max_file_size:
+                                    dst_io.file_table[dst_file_id] = dst_offset
+                                    dst_val_fp.close()
+                                    dst_io.max_vfiles += 1
+                                    dst_file_id += 1
+                                    dst_offset = 0
+                                    dst_val_fp = dst_files_obj.VAL_open(dst_file_id, 'wb', buffering=VAL_FILE_BUF_SIZE)
+
+                                file_id_d = dst_file_id
+                                offset_d = dst_offset
+                                row_size_d = dst_val_fp.write(data_d)
+                                dst_offset += row_size_d
                         else:
                             try:
                                 val = src_io_read_value(val_fp, offset, row_size, val_size)
@@ -2559,11 +2586,23 @@ class JDb(JDbReader):
                                 data = offset_d
                                 val_size_d = len(data)
                                 data_d = dst_io_pad(data, max_size=0)
-                                val_fp_d, file_id_d, offset_d = dst_get_val_fp(dst_fp, req_size=len(data_d), max_fp=128)
-                                val_fp_d.seek(offset_d)
-                                row_size_d = val_fp_d.write(data_d)
-                                dst_io.file_table[file_id_d] = max(dst_io.file_table[file_id_d], offset_d + row_size_d)
-                                dst_io.max_vfiles = max(dst_io.max_vfiles, file_id_d+1)
+                                req_size = len(data_d)
+                                if dst_val_fp is None:
+                                    dst_file_id = dst_offset = 0
+                                    dst_val_fp = dst_files_obj.VAL_open(dst_file_id, 'wb', buffering=VAL_FILE_BUF_SIZE)
+
+                                elif dst_offset+req_size > dst_max_file_size:
+                                    dst_io.file_table[dst_file_id] = dst_offset
+                                    dst_val_fp.close()
+                                    dst_io.max_vfiles += 1
+                                    dst_file_id += 1
+                                    dst_offset = 0
+                                    dst_val_fp = dst_files_obj.VAL_open(dst_file_id, 'wb', buffering=VAL_FILE_BUF_SIZE)
+
+                                file_id_d = dst_file_id
+                                offset_d = dst_offset
+                                row_size_d = dst_val_fp.write(data_d)
+                                dst_offset += row_size_d
 
                     dst_row_id = dst_io.n_records
                     dst_sync_id = dst_io.sync_id
@@ -2571,6 +2610,11 @@ class JDb(JDbReader):
                     dst_io.key_table.set(key, dst_row_id, kflags|KF_EXCL)
                     dst_io.sync_id = (dst_sync_id + 1) & 0X_7FF_FFFF_FFFF
                     dst_io.n_records += 1
+
+                if dst_val_fp is not None:
+                    dst_io.file_table[dst_file_id] = dst_offset
+                    dst_val_fp.close()
+                    dst_io.max_vfiles += 1
 
                 key_fp_d.truncate()
                 jdb.fsize = dst_io.file_size = 0
@@ -2585,11 +2629,11 @@ class JDb(JDbReader):
 
                     if offset < old_offset: # pragma: no cover
                         print(f'\ntruncating VAL file -> {file_id} [{old_offset:,} -> {offset:,}]')
-                        val_fp, __i, __o = jdb.f_get_val_fp(dst_fp, file_id, max_fp=128)
-                        dst_io.file_table[file_id] = offset  # f_get_val_fp reloads it from disk
-                        val_fp.seek(offset)
-                        val_fp.truncate()
-                        files_obj.fsync(val_fp.fileno())
+                        # val_fp, __i, __o = jdb.f_get_val_fp(dst_fp, file_id, max_fp=128)
+                        # dst_io.file_table[file_id] = offset  # f_get_val_fp reloads it from disk
+                        # val_fp.seek(offset)
+                        # val_fp.truncate()
+                        # files_obj.fsync(val_fp.fileno())
 
                 if src_io.swap_id == dst_io.swap_id:
                     dst_io.swap_id += (rand_id + 1)
