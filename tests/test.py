@@ -11752,7 +11752,8 @@ class TestJDb(unittest.TestCase):
             buf = io.StringIO()
             with redirect_stdout(buf):
                 func()
-            return [re.sub(r'\d\d-\d\d-\d\d', 'D', ll) for ll in buf.getvalue().splitlines()
+            text = re.sub(r'\x1b\[[\d;]*m', '', buf.getvalue()) # FORCE_COLOR may be set outside
+            return [re.sub(r'\d\d-\d\d-\d\d', 'D', ll) for ll in text.splitlines()
                         if ll.startswith(' ')]
 
         for config in self.jdb_configs:
@@ -11863,6 +11864,62 @@ class TestJDb(unittest.TestCase):
         jdb.verbose = 0
         self.assertEqual(lines_of(lambda: group.__setitem__('x', 3)), [])
         self.assertIs(type(group), JDb)
+
+        # colour: only on a terminal, and it never changes the text
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        def changes():
+            jdb = JDb(verbose=2)
+            jdb['a'] = [1]
+            jdb['a'] = [1,2]
+            jdb.set_date('a', ttl=7)
+            jdb.rename({'a':'b'})
+            jdb.set_date('b', '2020-01-01', '2020-01-01', ttl=1)
+            jdb.get('b')
+            jdb.revert('b')
+            jdb['c\x1b[31m\n'] = {'x\x1b[0m':1, 'y':1}
+            jdb['c\x1b[31m\n'] = {'x\x1b[0m':2, 'y':1}
+            del jdb['c\x1b[31m\n']
+            try:
+                with jdb.transaction():
+                    jdb['d'] = 1
+                    raise KeyError
+            except KeyError:
+                pass
+            jdb['d'] = 1
+            jdb.clear(agree='yes', wait_sec=0)
+
+        def output(out, **env):
+            saved = {k: os.environ.pop(k, None) for k in ('NO_COLOR', 'FORCE_COLOR', 'TERM')}
+            os.environ.update(env)
+            try:
+                with redirect_stdout(out):
+                    changes()
+            finally:
+                for k, v in saved.items():
+                    os.environ.pop(k, None)
+                    if v is not None:
+                        os.environ[k] = v
+            return out.getvalue()
+
+        plain = output(io.StringIO())
+        color = output(Tty())
+        self.assertNotIn('\x1b', plain, 'a redirected trace, or a key/field name, put ANSI codes in the output')
+        self.assertEqual(re.sub(r'\x1b\[[\d;]*m', '', color), plain)
+        self.assertIn('c\\x1b[31m\\n', plain)
+        for tag, code in (('DEL','31'), ('CHG','33'), ('EXP','35'), ('RVT','32'), ('REN','36'), ('SET','36'), ('CLR','1;31'), ('UNDO','1;32')):
+            lines = [ll for ll in color.splitlines() if f'm{tag}[' in ll]
+            self.assertTrue(lines, tag)
+            for line in lines:
+                self.assertTrue(line.startswith(f' \x1b[{code}m{tag}['), repr(line))
+                self.assertEqual(line.count('\x1b[0m') > 0, True)
+        self.assertRegex(color, r'CHG\[a\]:\x1b\[0m \x1b\[2m[^\x1b]+\|\x1b\[0m \[1\] -> \[1, 2\]\n')
+        self.assertRegex(color, r'\x1b\[0mttl=0>7d\x1b\[2m', 'the field SET changed must not be dim')
+        self.assertEqual(output(Tty(), NO_COLOR='1'), plain)
+        self.assertEqual(output(Tty(), TERM='dumb'), plain)
+        self.assertEqual(output(io.StringIO(), FORCE_COLOR='1'), color)
 
         # a console that cannot print must not fail a write that already happened
         class BadOut(io.StringIO):

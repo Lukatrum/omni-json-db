@@ -23,10 +23,17 @@ One line is printed per changed record, after the change was made::
 
 New records are not reported. ``a>b`` in a field reads "was a, now b"; a field
 that did not change is printed once.
+
+On a terminal the tag and key are coloured by what became of the data -- red it
+is gone, magenta it expired, yellow it was replaced, green it is back, cyan only
+the name or metadata moved -- and the fields before the value are dim. Colour is
+left out when stdout is not a terminal, so a redirected trace stays plain text;
+the ``NO_COLOR`` and ``FORCE_COLOR`` environment variables override that.
 """
 # pylint: disable=no-member # a mixin: every self.x here belongs to the class it is mixed into
 from __future__ import annotations
 import sys
+from os import environ
 from contextlib import contextmanager
 from datetime import timedelta
 from reprlib import Repr
@@ -38,11 +45,43 @@ from .utils import KF_EXPIRE, KF_GROUP, LOCKED, MISSING, key_flag_letters
 MAX_TEXT  = 60  # characters of one value
 MAX_DIFFS = 4   # changed dict fields spelled out before '...'
 
+RESET, DIM = '\x1b[0m', '\x1b[2m'
+COLORS = {
+    'DEL':  '\x1b[31m',      # red: gone
+    'CLR':  '\x1b[1;31m',    # bold red: all of it gone
+    'EXP':  '\x1b[35m',      # magenta: gone, but nobody deleted it
+    'CHG':  '\x1b[33m',      # yellow: replaced
+    'RVT':  '\x1b[32m',      # green: back
+    'UNDO': '\x1b[1;32m',    # bold green: all of it back
+    'REN':  '\x1b[36m',      # cyan: the value did not change
+    'SET':  '\x1b[36m',
+}
+
 _REPR = Repr()
 _REPR.maxlevel = 3
 _REPR.maxlist = _REPR.maxtuple = _REPR.maxset = _REPR.maxfrozenset = 8
 _REPR.maxdict = 6
 _REPR.maxstring = _REPR.maxother = _REPR.maxlong = MAX_TEXT
+
+def z_safe(text:str) -> str:
+    """Escape what would break the line or drive the terminal; other text is kept."""
+    return text if text.isprintable() else \
+        ''.join(c if c.isprintable() else c.encode('unicode_escape').decode('ascii') for c in text)
+
+def z_has_color() -> bool:
+    """Whether stdout, as it is right now, should get ANSI colours."""
+    if environ.get('NO_COLOR'):
+        return False
+
+    if environ.get('FORCE_COLOR'):
+        return True
+
+    out = sys.stdout
+    try:
+        # a notebook renders ANSI but does not call itself a terminal
+        return out.isatty() and environ.get('TERM') != 'dumb' or type(out).__module__ == 'ipykernel.iostream'
+    except (AttributeError, ValueError): # no stdout, or a closed one
+        return False
 
 def z_text(val:Any) -> str:
     """Render one value on one line, without walking all of a large one."""
@@ -57,6 +96,7 @@ def z_text(val:Any) -> str:
     except Exception: # pylint: disable=broad-except
         return f'<{type(val).__name__}>'
 
+    text = z_safe(text)
     return text if len(text) <= MAX_TEXT else f'{text[:MAX_TEXT-3]}...'
 
 def z_change(old:Any, new:Any) -> str:
@@ -82,9 +122,9 @@ def z_change(old:Any, new:Any) -> str:
 
 def _z_diff(old:Any, new:Any) -> str:
     if old.__class__ is new.__class__ is dict:
-        diff = [f'{k}: {z_text(old[k])} -> {z_text(v)}' if k in old else f'+{k}: {z_text(v)}'
+        diff = [f'{z_safe(str(k))}: {z_text(old[k])} -> {z_text(v)}' if k in old else f'+{z_safe(str(k))}: {z_text(v)}'
                     for k, v in new.items() if k not in old or old[k] != v]
-        diff += [f'-{k}: {z_text(v)}' for k, v in old.items() if k not in new]
+        diff += [f'-{z_safe(str(k))}: {z_text(v)}' for k, v in old.items() if k not in new]
         if old and new and diff:
             more = f', ...{len(diff)-MAX_DIFFS} more' if len(diff) > MAX_DIFFS else ''
             return f'{{{", ".join(diff[:MAX_DIFFS])}{more}}}'
@@ -138,7 +178,10 @@ class JTrace:
     """
     __slots__ = ()
 
-    def _trace_out(self, line:str) -> None:
+    def _trace_out(self, tag:str, key:str, text:str) -> None:
+        """Print ``TAG[key]: text``, the head in the tag's colour."""
+        head = f'{tag}[{z_safe(self._trace[1] + key)}]:'
+        line = f' {COLORS[tag]}{head}{RESET} {text}' if z_has_color() else f' {head} {text}'
         # the record is already on disk: a broken console must not turn that into an error
         try:
             try:
@@ -169,7 +212,7 @@ class JTrace:
         except Exception: # pylint: disable=broad-except
             return MISSING  # deleting an unreadable record is legal, and is how it gets repaired
 
-    def _trace_line(self, tag:str, old:tuple, new:tuple, sync_id:int, text:Optional[str]=None) -> None:
+    def _trace_line(self, tag:str, old:tuple, new:tuple, sync_id:int, value:Optional[str]=None) -> None:
         """Print one record line, right after the change it describes.
 
         Args:
@@ -177,32 +220,32 @@ class JTrace:
             old (tuple): The KEY row before.
             new (tuple): The KEY row after; ``old`` again when there is only one state.
             sync_id (int): ``io.sync_id`` when ``old`` was read.
-            text (Optional[str], optional): The value part. Defaults to None.
+            value (Optional[str], optional): The value part. Defaults to None.
         """
         ver = (self.io.sync_id - 1) & 0X_7FF_FFFF_FFFF # each change moves it by one
         key = old[0]
         if new[0] != key:
             key = f'{key} -> {new[0]}'
 
-        if not key.isprintable():
-            key = key.encode('unicode_escape').decode('ascii')
-
-        line = f' {tag}[{self._trace[1]}{key}]: {z_pair(z_day(old[6]), z_day(new[6]))}|{z_pair(z_day(old[7]), z_day(new[7]))}' \
-                f'|#{ver}'
+        fields = [(z_day(old[6]), z_day(new[6]), '', ''), (z_day(old[7]), z_day(new[7]), '', ''), (ver, ver, '#', '')]
         if old[4] or new[4]: # 0 = a number, bool or empty value held in the KEY row itself
-            line += f'|{z_pair(old[4], new[4])}B'
+            fields.append((old[4], new[4], '', 'B'))
 
         if old[8] > 0 or new[8] > 0:
-            line += f'|ttl={z_pair(z_ttl(old[8]), z_ttl(new[8]))}'
+            fields.append((z_ttl(old[8]), z_ttl(new[8]), 'ttl=', ''))
 
         old_f, new_f = old[9] & ~KF_EXPIRE, new[9] & ~KF_EXPIRE
         if old_f or new_f:
-            line += f'|flags={z_pair(z_flags(old_f), z_flags(new_f))}'
+            fields.append((z_flags(old_f), z_flags(new_f), 'flags=', ''))
 
-        if text is not None:
-            line += f'| {text}'
+        info = [f'{pre}{z_pair(a, b)}{post}' for a, b, pre, post in fields]
+        dim, reset = (DIM, RESET) if z_has_color() else ('', '')
+        if dim and tag == 'SET': # here the field that moved is the news, so it stays bright
+            info = [text if a == b else f'{reset}{text}{dim}' for text, (a, b, _pre, _post) in zip(info, fields)]
 
-        self._trace_out(line if ver == sync_id else f'{line} (another process wrote first: old side may be stale)')
+        line = f'{dim}{"|".join(info)}'
+        line += reset if value is None else f'|{reset} {value}'
+        self._trace_out(tag, key, line if ver == sync_id else f'{line} (another process wrote first: old side may be stale)')
 
     def f_write(self, fp_dict:Dict[int,IO], key:str, val:Any, *args, **kwargs) -> bool:
         """Traced :meth:`JDb.f_write`; prints ``CHG``."""
@@ -305,7 +348,7 @@ class JTrace:
 
         ret = super().clear(*args, **kwargs)
         if ret and count != '0':
-            self._trace_out(f' CLR[{self._trace[1]}*]: {count} records')
+            self._trace_out('CLR', '*', f'{count} records')
 
         return ret
 
@@ -323,7 +366,7 @@ class JTrace:
                     stop = self.io.sync_id
         except BaseException:
             if stop > start:
-                self._trace_out(f' UNDO[{self._trace[1]}*]: transaction rolled back, #{start}..#{stop-1} did not happen')
+                self._trace_out('UNDO', '*', f'transaction rolled back, #{start}..#{stop-1} did not happen')
             raise
 
     def _set_group(self, name:str, group_jdb:JDbReader) -> JDbReader:
