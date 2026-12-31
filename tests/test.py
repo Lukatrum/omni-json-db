@@ -11744,6 +11744,291 @@ class TestJDb(unittest.TestCase):
             fsize = sum(jdb.file_table.values()) if jdb.file_table else 0
             print(f'{filename}|{jdb}| size:{fsize//1024:,}KB used:{used_s:.4f}s')
 
+    def test_verbose(self):
+        from contextlib import redirect_stdout
+        import omni_json_db.jdb_trace
+
+        def lines_of(func):
+            """Run func() and return what the trace printed, dates blanked."""
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                func()
+            text = re.sub(r'\x1b\[[\d;]*m', '', buf.getvalue()) # FORCE_COLOR may be set outside
+            return [re.sub(r'\d\d-\d\d-\d\d', 'D', ll) for ll in text.splitlines()
+                        if ll.startswith(' ')]
+
+        for config in self.jdb_configs:
+            filename = config['KEY_file']
+            jdb = self.jdbs[filename]
+            jdb.clear(agree='yes', wait_sec=0, **config)
+            cls = type(jdb)
+            print(Style(f'Testing {filename} {jdb}', yellow=1))
+
+            def check(func, *patterns, _name=filename):
+                lines = lines_of(func)
+                self.assertEqual(len(lines), len(patterns), f'{_name}: {lines}')
+                for line, pat in zip(lines, patterns):
+                    self.assertRegex(line, f'^{pat}$', _name)
+
+            # off: silent, and the handle is its plain class
+            self.assertEqual(jdb.verbose, 0)
+            check(lambda: jdb.update({'a':1}) and jdb.update({'a':2}))
+            jdb.verbose = 2
+            self.assertEqual(jdb.verbose, 2)
+            self.assertIsInstance(jdb, JDb)
+            self.assertEqual(type(jdb).__name__, cls.__name__)
+
+            # new records are not reported, changes and deletions are
+            check(lambda: jdb.insert({f'k{v}':list(range(v+1)) for v in range(20)}))
+            check(lambda: jdb.__setitem__('new', 1))
+            check(lambda: jdb.__setitem__('k0', [1,2]), r" CHG\[k0\]: D\|D\|#\d+\|\d+>\d+B\| \[0\] -> \[1, 2\]")
+            check(lambda: jdb.__setitem__('k0', [1,2]))
+            check(lambda: jdb.__delitem__('k1'), r" DEL\[k1\]: D\|D\|#\d+\|\d+B\| \[0, 1\]")
+            check(lambda: jdb.pop('new'), r" DEL\[new\]: D\|D\|#\d+\| 1")
+            check(lambda: jdb.remove('k2', 'k3', 'nokey'), r' DEL\[k[23]\]: .*', r' DEL\[k[23]\]: .*')
+            check(lambda: jdb.remove_fast('k4'), r' DEL\[k4\]: .* \[0, 1, 2, 3, 4\]')
+
+            # the bulk loader hands existing keys to f_write()
+            def bulk():
+                with jdb.open(read_only=False) as fp:
+                    jdb.f_extend(fp, {'k5':0, 'z1':1, 'z2':2}, replace=True)
+            check(bulk, r' CHG\[k5\]: .* \[0, 1, 2, 3, 4, 5\] -> 0')
+
+            # dicts show only the fields that moved
+            jdb['u'] = {'n':'Amy', 'age':30, 'm':1}
+            check(lambda: jdb.__setitem__('u', {'n':'Amy', 'age':31, 't':2}),
+                r' CHG\[u\]: .*\{age: 30 -> 31, \+t: 2, -m: 1\}')
+
+            # a difference past the cut is still shown
+            long = list(range(100))
+            jdb['l'] = long
+            check(lambda: jdb.__setitem__('l', long[:57] + [-1] + long[58:]), r' CHG\[l\]: .*\| \[57\]: 57 -> -1')
+
+            # metadata, rename, link, locked record
+            check(lambda: jdb.set_date('u', ttl=7), r' SET\[u\]: .*\|ttl=0>7d')
+            check(lambda: jdb.set_key_flags('u', '+r'), r' SET\[u\]: .*\|ttl=7d\|flags=none>r')
+            check(lambda: jdb.remove('u', key_flags='q'))
+            check(lambda: jdb.set_key_flags('u', '-r'), r' SET\[u\]: .*\|flags=r>none')
+            check(lambda: jdb.rename({'k6':'k6b'}), r' REN\[k6 -> k6b\]: .*')
+            jdb.set_link('ln', 'k7')
+            check(lambda: jdb.__setitem__('ln', 70), r' CHG\[k7\]: .* -> 70')
+
+            # change number: revert(version=N) brings back the left-hand value of line #N
+            if jdb.flags & JFlag.REVERT:
+                jdb.recycle(verbose=False)
+                line = lines_of(lambda: jdb.__setitem__('k8', 'changed'))[0]
+                ver = int(re.search(r'#(\d+)', line).group(1))
+                check(lambda: jdb.revert('k8', version=ver), r" RVT\[k8\]: .* 'changed' -> \[0, 1, 2, 3, 4, 5, 6, 7, \.\.\.\]")
+                self.assertEqual(jdb['k8'], list(range(9)))
+                check(lambda: jdb.__delitem__('k8'), r' DEL\[k8\]: .*')
+                check(lambda: jdb.unremove('k8'), r' RVT\[k8\]: .*')
+
+            # a rollback says so, and really rolls back
+            expect = dict(jdb.items())
+            def rollback():
+                with self.assertRaises(RuntimeError):
+                    with jdb.transaction():
+                        jdb['k9'] = 9
+                        del jdb['k10']
+                        raise RuntimeError('rollback')
+            check(rollback, r' CHG\[k9\]: .*', r' DEL\[k10\]: .*', r' UNDO\[\*\]: transaction rolled back, #\d+\.\.#\d+ did not happen')
+            self.assertEqual(dict(jdb.items()), expect)
+
+            # an expiry is not a caller's delete
+            jdb.set('t', 1, ttl=1)
+            jdb.set_date('t', '2020-01-01', '2020-01-01', ttl=1)
+            check(lambda: jdb.get('t'), r' EXP\[t\]: D\|D\|#\d+\|ttl=1d\| 1')
+
+            # level 1 has no value
+            jdb.verbose = 1
+            check(lambda: jdb.__setitem__('k11', 0), r' CHG\[k11\]: D\|D\|#\d+\|\d+>0B')
+
+            # off again
+            jdb.verbose = 0
+            self.assertIs(type(jdb), cls)
+            check(lambda: jdb.__delitem__('k11'))
+            for bad in (3, -1, '2', None):
+                with self.assertRaises(JValueError):
+                    jdb.verbose = bad
+
+            self.assertFalse(jdb.check_error(verbose=False), filename)
+            jdb.verbose = 1
+            n_records = len(jdb)
+            check(lambda: jdb.clear(agree='yes', wait_sec=0, **config), rf' CLR\[\*\]: {n_records} records')
+            jdb.verbose = 0
+
+        # groups follow their parent, with the full path
+        jdb = JDb(verbose=2)
+        group = jdb.add_group('g')
+        group['x'] = 1
+        self.assertRegex(lines_of(lambda: jdb.__setitem__('g:::x', 2))[0], r'^ CHG\[g:::x\]: .* 1 -> 2$')
+        jdb.verbose = 0
+        self.assertEqual(lines_of(lambda: group.__setitem__('x', 3)), [])
+        self.assertIs(type(group), JDb)
+
+        # colour: only on a terminal, and it never changes the text
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        def changes():
+            jdb = JDb(verbose=2)
+            jdb['a'] = [1]
+            jdb['a'] = [1,2]
+            jdb.set_date('a', ttl=7)
+            jdb.rename({'a':'b'})
+            jdb.set_date('b', '2020-01-01', '2020-01-01', ttl=1)
+            jdb.get('b')
+            jdb.revert('b')
+            jdb['c\x1b[31m\n'] = {'x\x1b[0m':1, 'y':1}
+            jdb['c\x1b[31m\n'] = {'x\x1b[0m':2, 'y':1}
+            del jdb['c\x1b[31m\n']
+            try:
+                with jdb.transaction():
+                    jdb['d'] = 1
+                    raise KeyError
+            except KeyError:
+                pass
+            jdb['d'] = 1
+            jdb.clear(agree='yes', wait_sec=0)
+
+        def output(out, **env):
+            saved = {k: os.environ.pop(k, None) for k in ('NO_COLOR', 'FORCE_COLOR', 'TERM')}
+            os.environ.update(env)
+            try:
+                with redirect_stdout(out):
+                    changes()
+            finally:
+                for k, v in saved.items():
+                    os.environ.pop(k, None)
+                    if v is not None:
+                        os.environ[k] = v
+            return out.getvalue()
+
+        plain = output(io.StringIO())
+        color = output(Tty())
+        self.assertNotIn('\x1b', plain, 'a redirected trace, or a key/field name, put ANSI codes in the output')
+        self.assertEqual(re.sub(r'\x1b\[[\d;]*m', '', color), plain)
+        self.assertIn('c\\x1b[31m\\n', plain)
+        for tag, code in (('DEL','31'), ('CHG','33'), ('EXP','35'), ('RVT','32'), ('REN','36'), ('SET','36'), ('CLR','1;31'), ('UNDO','1;32')):
+            lines = [ll for ll in color.splitlines() if f'm{tag}[' in ll]
+            self.assertTrue(lines, tag)
+            for line in lines:
+                self.assertTrue(line.startswith(f' \x1b[{code}m{tag}['), repr(line))
+                self.assertEqual(line.count('\x1b[0m') > 0, True)
+        self.assertRegex(color, r'CHG\[a\]:\x1b\[0m \x1b\[2m[^\x1b]+\|\x1b\[0m \[1\] -> \[1, 2\]\n')
+        self.assertRegex(color, r'\x1b\[0mttl=0>7d\x1b\[2m', 'the field SET changed must not be dim')
+        self.assertEqual(output(Tty(), NO_COLOR='1'), plain)
+        self.assertEqual(output(Tty(), TERM='dumb'), plain)
+        self.assertEqual(output(io.StringIO(), FORCE_COLOR='1'), color)
+
+        # a damaged date must not fail the delete that repairs it
+        self.assertEqual(omni_json_db.jdb_trace.z_day(2**22-1), '?')
+
+        # a console that cannot print must not fail a write that already happened
+        class BadOut(io.StringIO):
+            def write(self, _s):
+                raise OSError('closed')
+
+        jdb = JDb(verbose=2)
+        jdb['a'] = 1
+        with redirect_stdout(BadOut()):
+            jdb['a'] = 2
+        self.assertEqual(jdb['a'], 2)
+
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding='cp1252', write_through=True)
+        with redirect_stdout(out):
+            jdb['a'] = '\u4e2d\U0001f600'
+        self.assertIn(b"2 -> '\\u4e2d\\U0001f600'", raw.getvalue())
+
+        # ... nor must a value that cannot be compared or printed
+        class Odd(dict):
+            def __ne__(self, _o):
+                raise ValueError('ambiguous')
+            __eq__ = __ne__
+            __hash__ = None
+            def __repr__(self):
+                raise ValueError('no repr')
+        jdb['odd'] = {'a':1, 'b':1}
+        lines = lines_of(lambda: jdb.__setitem__('odd', {'a':Odd(x=1), 'b':1}))
+        self.assertRegex(lines[0], r' CHG\[odd\]: ')
+        self.assertEqual(jdb['odd'], {'a':{'x':1}, 'b':1})
+
+        # another process writing between the read and the lock upgrade is owned up to
+        jdb = JDb('db/test_race.jdb', verbose=2)
+        jdb.clear(agree='yes', wait_sec=0)
+        jdb['a'] = 'mine'
+        other = JDb('db/test_race.jdb')
+        wlock = jdb.file_lock._wlock
+        def race(*args, **kwargs):
+            jdb.file_lock._wlock = wlock
+            other['a'] = 'theirs'
+            return wlock(*args, **kwargs)
+        def write():
+            with jdb.open(read_only=True) as fp:
+                jdb.file_lock._wlock = race
+                jdb.f_write(fp, 'a', 'new')
+        self.assertRegex(lines_of(write)[0], r"^ CHG\[a\]: .* 'mine' -> 'new' \(another process wrote first: old side may be stale\)$")
+        self.assertEqual(other['a'], 'new')
+
+        # a no-op must not take the write lock
+        with jdb.open(read_only=True) as fp:
+            self.assertFalse(jdb.f_write(fp, 'a', 'new'))
+            self.assertEqual(jdb.file_lock.mode, 'r', 'the trace took the write lock for a no-op')
+
+        # clear() must still reset a database whose header is garbage
+        jdb = JDb(verbose=1)
+        jdb['a'] = 1
+        with jdb.files_obj.KEY_open('rb+') as fp:
+            fp.write(b'a' * 128)
+        jdb.io.file_size = 0
+        self.assertEqual(lines_of(lambda: jdb.clear(agree='yes', wait_sec=0)), [' CLR[*]: unreadable records'])
+        self.assertEqual(len(jdb), 0)
+
+        # the traced path writes the same bytes as the untraced one
+        def script(jdb):
+            jdb.update({f'k{v}':list(range(v % 40)) for v in range(200)})
+            for v in range(0, 200, 3):
+                jdb[f'k{v}'] = 'x' * (v % 60)
+            jdb.remove(*[f'k{v}' for v in range(0, 200, 7)])
+            jdb.rename({'k1':'r1'})
+            jdb.set_date('k2', ttl=9)
+            jdb.set_key_flags('k4', '+h')
+            jdb.revert('k6', 'k7')
+            with jdb.transaction():
+                jdb['k8'] = 1
+            jdb['k9'] = 'y' * 300
+
+        def files_of(verbose, key_limit, flags):
+            random.seed(7)
+            name = f'db/test_trace{verbose}.jdb'
+            for fn in os.listdir('db'):
+                if fn.startswith(f'test_trace{verbose}'):
+                    os.remove(f'db/{fn}')
+            _time = omni_json_db.jdb.time
+            omni_json_db.jdb.time = lambda: 1e9
+            try:
+                with redirect_stdout(io.StringIO()):
+                    jdb = JDb(name, key_limit=key_limit, flags=flags, verbose=verbose)
+                    script(jdb)
+            finally:
+                omni_json_db.jdb.time = _time
+            out = {}
+            for fn in sorted(os.listdir('db')):
+                if fn.startswith(f'test_trace{verbose}') and not fn.upper().endswith('LCK'):
+                    with open(f'db/{fn}', 'rb') as fp:
+                        out[fn.replace(f'test_trace{verbose}', '')] = fp.read()
+            return out
+
+        import omni_json_db.jdb
+        os.makedirs('db', exist_ok=True)
+        for key_limit in ('no', 'bt', 'l0', 'l2', 'l5', 32):
+            for flags in (JFlag.REVERT, JFlag(0), JFlag.REVERT|JFlag.SPLIT):
+                base = files_of(0, key_limit, flags)
+                self.assertGreaterEqual(len(base), 2)
+                self.assertEqual(files_of(2, key_limit, flags), base, f'{key_limit} {flags}')
+
     def test_transaction(self):
         for config in self.jdb_configs:
             st_time = time.perf_counter()
