@@ -394,8 +394,11 @@ class JDb(JDbReader):
         record, ``2`` adds the value (``old -> new``). New records are never
         reported, and only what *this handle* does is seen -- use
         :meth:`add_notify` to follow changes from code. Groups follow their
-        parent. This is a debugging aid: a line is printed per record, inside
-        the write lock.
+        parent. This is a debugging aid, not a log: the lines of one thread
+        come out together when its outermost :meth:`open` is left, after the
+        files are closed and the lock is released, so a crash inside the block
+        loses them. At 4096 lines or 1M characters they are printed early,
+        inside the lock, so a bulk change does not hold them all in memory.
 
         Example:
             >>> jdb = JDb(verbose=2)
