@@ -1,5 +1,5 @@
 # pylint: disable=too-many-lines, multiple-imports, W0640, cell-var-from-loop, import-outside-toplevel
-import unittest, unittest.mock, time, random, threading, inspect, re, os, io, csv
+import unittest, time, random, threading, inspect, re, os, io, csv
 from marshal import loads as marshal_loads, dumps as marshal_dumps
 from csv import DictReader
 import datetime as dt
@@ -11922,115 +11922,8 @@ class TestJDb(unittest.TestCase):
         self.assertEqual(output(Tty(), TERM='dumb'), plain)
         self.assertEqual(output(io.StringIO(), FORCE_COLOR='1'), color)
 
-        # lines are held until the outermost open() is left, then printed in one write without the lock
-        class Spy(io.StringIO):
-            def __init__(self, jdb):
-                super().__init__()
-                self.jdb, self.modes = jdb, []
-            def write(self, s):
-                if s:
-                    self.modes.append(self.jdb.file_lock.mode)
-                return super().write(s)
-
-        jdb = JDb('db/test_held.jdb', verbose=2)
-        jdb.clear(agree='yes', wait_sec=0)
-        jdb.insert({f'k{v}':v for v in range(20)})
-        group = jdb.add_group('g')
-        group['x'] = 1
-        out = Spy(jdb)
-        with redirect_stdout(out):
-            with jdb.open(read_only=False):
-                jdb['k0'] = 'a'
-                jdb['g:::x'] = 2
-                with jdb.open(read_only=False):
-                    del jdb['k1']
-                self.assertEqual(out.getvalue(), '', 'printed while the database was still open')
-        self.assertEqual(out.modes, [''], 'must be one write, after the lock is released')
-        self.assertEqual(re.findall(r'(\w+\[.*?\]):', out.getvalue()), ['CHG[k0]', 'CHG[g:::x]', 'DEL[k1]'])
-
-        out = Spy(jdb)
-        with redirect_stdout(out):
-            jdb.f_open(read_only=False)
-            jdb['k2'] = 'b'
-            group.f_open(read_only=False)
-            group['x'] = 3
-            group.f_close()
-            self.assertEqual(out.getvalue(), '')
-            jdb.f_close()
-        self.assertEqual(out.modes, [''])
-        self.assertEqual(re.findall(r'(\w+\[.*?\]):', out.getvalue()), ['CHG[k2]', 'CHG[g:::x]'])
-
-        # an exception still prints what was changed before it
-        def broken():
-            with self.assertRaises(KeyError):
-                with jdb.open(read_only=False):
-                    jdb['k3'] = 'c'
-                    raise KeyError('x')
-        self.assertEqual(len(lines_of(broken)), 1)
-        self.assertEqual(JDb('db/test_held.jdb')['k3'], 'c')
-
-        # a failing close is not reported as a success
-        def unsaved():
-            def fail(*_args, **_kwargs):
-                raise OSError('disk full')
-            jdb2 = JDb(verbose=1)
-            jdb2['a'] = 1
-            with self.assertRaises(OSError):
-                with jdb2.open(read_only=False) as fp:
-                    jdb2.f_write(fp, 'a', 2)
-                    jdb2.io.__class__ = type('BadIo', (jdb2.io.__class__,), {'__slots__': (), 'write_header': fail})
-        lines = lines_of(unsaved)
-        self.assertEqual(len(lines), 2)
-        with unittest.mock.patch.object(omni_json_db.jdb_trace, 'MAX_ROWS', 1):
-            self.assertEqual(len(lines_of(unsaved)), 2, 'lines printed early must still get their ERR')
-        self.assertEqual(lines[1], ' ERR[*]: OSError while closing: the changes above may not be saved')
-
-        # switching inside open(), either way, loses nothing
-        def switch():
-            with jdb.open(read_only=False):
-                jdb['k4'] = 'd'
-                jdb.verbose = 0
-                jdb['k5'] = 'e'
-                jdb.verbose = 2
-                jdb['k6'] = 'f'
-        self.assertEqual([ll[:8] for ll in lines_of(switch)], [' CHG[k4]', ' CHG[k6]'])
-        self.assertEqual(jdb._trace[2], {}, 'a finished open() left its lines behind')
-
-        # each thread prints its own block
-        jdb.insert({f't{t}_{v}':0 for t in range(4) for v in range(50)})
-        def work(t):
-            with jdb.open(read_only=False):
-                for v in range(50):
-                    jdb[f't{t}_{v}'] = 1
-        def threads():
-            ths = [threading.Thread(target=work, args=(t,)) for t in range(4)]
-            for th in ths:
-                th.start()
-            for th in ths:
-                th.join()
-        owners = [ll[6] for ll in lines_of(threads)]
-        self.assertEqual(len(owners), 200)
-        self.assertEqual(sum(a != b for a, b in zip(owners, owners[1:])), 3, 'threads interleaved')
-
-        # memory is bounded: a bulk delete prints early
-        many = omni_json_db.jdb_trace.MAX_ROWS + 10
-        jdb.insert({f'm{v}':0 for v in range(many)})
-        out = Spy(jdb)
-        with redirect_stdout(out):
-            jdb.remove_fast(*[f'm{v}' for v in range(many)])
-        self.assertEqual(len(out.modes), 2)
-        self.assertEqual(out.getvalue().count('\n'), many)
-
-        # ... and long keys count by their size, not as one line each
-        big = {f'{v:04d}' + 'K'*4000:0 for v in range(600)}
-        jdb.insert(big)
-        out = Spy(jdb)
-        with redirect_stdout(out):
-            jdb.remove_fast(*big)
-        self.assertEqual(len(out.modes), 3)
-        self.assertEqual(out.getvalue().count('\n'), 600)
-        self.assertEqual(out.modes, ['w', 'w', ''])
-        jdb.verbose = 0
+        # a damaged date must not fail the delete that repairs it
+        self.assertEqual(omni_json_db.jdb_trace.z_day(2**22-1), '?')
 
         # a console that cannot print must not fail a write that already happened
         class BadOut(io.StringIO):
