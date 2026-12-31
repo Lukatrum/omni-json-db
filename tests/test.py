@@ -1,5 +1,5 @@
 # pylint: disable=too-many-lines, multiple-imports, W0640, cell-var-from-loop, import-outside-toplevel
-import unittest, time, random, threading, inspect, re, os, io, csv
+import unittest, unittest.mock, time, random, threading, inspect, re, os, io, csv
 from marshal import loads as marshal_loads, dumps as marshal_dumps
 from csv import DictReader
 import datetime as dt
@@ -11921,6 +11921,62 @@ class TestJDb(unittest.TestCase):
         self.assertEqual(output(Tty(), NO_COLOR='1'), plain)
         self.assertEqual(output(Tty(), TERM='dumb'), plain)
         self.assertEqual(output(io.StringIO(), FORCE_COLOR='1'), color)
+
+        # values: from/to an empty dict, a long string, an object repr() cannot walk
+        trace = omni_json_db.jdb_trace
+        self.assertEqual(trace.z_change({}, {'a':1}), "{} -> {'a': 1}")
+        self.assertEqual(trace.z_change({'a':1}, {}), "{'a': 1} -> {}")
+        self.assertEqual(trace.z_change('x'*100 + 'a' + 'y'*100, 'x'*100 + 'b' + 'y'*101),
+            "[100]: 'ayyyyyyyyyyyyyyy' -> 'byyyyyyyyyyyyyyy' (len 201>202)")
+        self.assertEqual(trace.z_text(type('deque', (), {'__module__':'collections'})()), '<deque>')
+
+        # no stdout (pythonw), or a closed one: no colour, no error
+        closed = io.StringIO()
+        closed.close()
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop('NO_COLOR', None)
+            os.environ.pop('FORCE_COLOR', None)
+            for out in (None, closed):
+                with redirect_stdout(out):
+                    has_color = trace.z_has_color()
+                self.assertFalse(has_color)
+
+        # a rollback that undid nothing has nothing to say
+        quiet = JDb(verbose=2)
+        def empty_rollback():
+            with self.assertRaises(RuntimeError):
+                with quiet.transaction():
+                    raise RuntimeError('rollback')
+        self.assertEqual(lines_of(empty_rollback), [])
+
+        # an unreadable value is still deleted, and shown as such
+        name = 'db/test_unreadable.jdb'
+        jdb = JDb(name, data_type='J+J', verbose=2)
+        jdb.clear(agree='yes', wait_sec=0)
+        jdb['bad'] = 'z' * 300
+        with jdb.open(read_only=False) as fp:
+            val_fp, _file_id, _offset = jdb.f_get_val_fp(fp, 0)
+            val_fp.seek(0)
+            val_fp.write(b'\xff' * 300)
+        with self.assertRaises(JTypeError):
+            jdb.get('bad')
+        self.assertRegex(lines_of(lambda: jdb.__delitem__('bad'))[0], r'^ DEL\[bad\]: .*\| <unreadable>$')
+        self.assertFalse('bad' in jdb)
+
+        # groups opened before the trace is switched on: one follows, one keeps its own setting
+        jdb = JDb()
+        jdb.verbose = 0                     # already off
+        follow, own = jdb.add_group('f'), jdb.add_group('o')
+        follow['x'] = own['x'] = 1
+        own.verbose = 1
+        jdb.verbose = 2
+        self.assertEqual((follow.verbose, own.verbose), (2, 1))
+        self.assertRegex(lines_of(lambda: follow.__setitem__('x', 2))[0], r'^ CHG\[f:::x\]: .* 1 -> 2$')
+        self.assertRegex(lines_of(lambda: own.__setitem__('x', 2))[0], r'^ CHG\[x\]: ')
+        jdb.verbose = 0
+        self.assertEqual((follow.verbose, own.verbose), (0, 1), 'the parent switched off a trace it did not switch on')
+        jdb.verbose = 1                     # switched on over a group that already has a trace
+        own.verbose = follow.verbose = jdb.verbose = 0
 
         # a damaged date must not fail the delete that repairs it
         self.assertEqual(omni_json_db.jdb_trace.z_day(2**22-1), '?')
