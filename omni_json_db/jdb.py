@@ -17,6 +17,7 @@ from .jdb_io import JIo, MAX_INDEX_SIZE, MIN_INDEX_SIZE, MAX_KEY_SIZE, \
         API_LATEST, NEW_DAY_MASK, OLD_DAY_MASK, THE_1ST_DATE, \
         g_VAL_J, g_VAL_S, g_VAL_M, g_VAL_P, g_VAL_Y, g_VAL_U, NOTIFY_SINK_LIMIT
 from .jdb_file import JFilesBase
+from .jdb_trace import set_trace
 from .jdb_query import Condition
 from .jdb_dc import  dc_key, dc_to_dict, dc_value, dc_records, dc_keys, is_dc
 from .jdb_codec import conv_ttl, MAX_TTL_DAYS, HALF_MIN_DAYS
@@ -225,7 +226,7 @@ class JDb(JDbReader):
 
     Uses file-level locking to stay safe under concurrent access.
     """
-    __slots__ = ()
+    __slots__ = ('_trace',)
 
     def __init__(self,\
             KEY_file:Union[str,bytearray,JFilesBase,JDbReader,None]=None,\
@@ -245,7 +246,8 @@ class JDb(JDbReader):
             val_codec:Optional[Any]=None,\
             key_codec:Optional[Any]=None, \
             warm_up:bool=False, \
-            index_cache:bool=False, **kwargs):
+            index_cache:bool=False, \
+            verbose:int=0, **kwargs):
         """
         Initialize the transactional JDb controller object mapping configurations sheets models.
 
@@ -338,6 +340,8 @@ class JDb(JDbReader):
                 shared buffer for :class:`JMemFiles`, a server-side sidecar over
                 :class:`JNetFiles`). Costs about 25 bytes per key and only applies to
                 ``key_limit='no'``/``'bt'``. See :meth:`JDbReader.save_index`. Defaults to ``False``.
+            verbose (int, optional): Print one line for every record this handle
+                changes or deletes; see :attr:`verbose`. Defaults to ``0`` (off).
             **kwargs: Extra arguments passed to internal components.
         
         Raises:
@@ -356,6 +360,7 @@ class JDb(JDbReader):
             >>> jdb = JDb('tenant42.jdb', data_type='J+U', val_codec=codec)
         
         """
+        self._trace = None
         key_obj = kwargs.pop('JDbKey_obj', JDbKey2(self))
         super().__init__(KEY_file=KEY_file,
             min_value_size=min_value_size,
@@ -377,6 +382,41 @@ class JDb(JDbReader):
             warm_up=warm_up,
             index_cache=index_cache,
             **kwargs)
+
+        if verbose:
+            self.verbose = verbose
+
+    @property
+    def verbose(self) -> int:
+        """Console trace of changes and deletions; assign to switch it at any time.
+
+        ``0`` prints nothing, ``1`` prints one line per changed or deleted
+        record, ``2`` adds the value (``old -> new``). New records are never
+        reported, and only what *this handle* does is seen -- use
+        :meth:`add_notify` to follow changes from code. Groups follow their
+        parent. This is a debugging aid: a line is printed per record, inside
+        the write lock.
+
+        Example:
+            >>> jdb = JDb(verbose=2)
+            >>> jdb += {k: list(range(k+1)) for k in range(100)}
+            >>> del jdb[1]
+             DEL[1]: 26-12-31|26-12-31|#100|3B| [0, 1]
+            >>> jdb[0] = [1, 2]
+             CHG[0]: 26-12-31|26-12-31|#101|2>3B| [0] -> [1, 2]
+            >>> jdb.verbose = 0
+
+        ``#101`` is the change number: while the old version is still parked,
+        ``jdb.revert('0', version=101)`` brings the left-hand value back.
+        """
+        return self._trace[0] if self._trace else 0
+
+    @verbose.setter
+    def verbose(self, level:int):
+        if not isinstance(level, int) or not 2 >= level >= 0:
+            raise JValueError(f'verbose must be 0, 1 or 2, got {level!r}')
+
+        set_trace(self, int(level), self._trace[1] if self._trace else '')
 
     def __setitem__(self, key:Union[str,Any], val:Any):
         """Add or update one or more records, selected by key, Condition, slice/date range, regex, or callable.
